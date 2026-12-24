@@ -149,6 +149,25 @@ describe('the employer register and the compensation offices', () => {
     assert.equal(byUid.http, 500);
   });
 
+  test('a lookup that failed is flagged as an error, one that found nothing is not', async () => {
+    const flag = async (name, args) => (await call(name, args)).isError;
+    assert.equal(await flag('eo_search_employers', { uid: '12' }), true);
+    assert.equal(await flag('eo_search_employers', {}), true);
+    portal.state.searchAnswers = 504;
+    assert.equal(await flag('eo_search_employers', { name: 'x' }), true);
+    portal.state.searchAnswers = 500;
+    assert.equal(await flag('eo_search_employers', { name: 'x' }), true);
+    assert.equal(await flag('eo_search_employers', { uid: '000000019' }), true);
+    portal.state.officesAnswer = 500;
+    assert.equal(await flag('eo_compensation_offices'), true);
+    // Nothing found is an answer, and so is a refused write: it says what
+    // became of the write in a field of its own.
+    portal.reset();
+    assert.equal(await flag('eo_search_employers', { uid: 'CHE-999.999.999' }), false);
+    assert.equal(await flag('eo_search_employers', { name: 'Example_B' }), false);
+    assert.equal(await flag('eo_submit', { business_id: OTHER_ID, confirm: true }), false);
+  });
+
   test('the offices are listed, and filtered by description or uid', async () => {
     assert.equal((await data('eo_compensation_offices')).offices.length, 2);
     assert.equal(portal.calls('GET', /compensation-offices/)[0].query.lang, 'de');

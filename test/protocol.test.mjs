@@ -41,8 +41,10 @@ describe('protocol', () => {
 
   test('an unknown tool is named as such', async () => {
     const srv = await spawnServer({ EO_BROWSER: '/nonexistent' });
-    const { data } = await srv.call('eo_nope');
+    const { data, isError } = await srv.call('eo_nope');
     assert.match(data.error, /unknown tool eo_nope/);
+    // A client that goes by the flag took the misspelt name for a success.
+    assert.equal(isError, true);
   });
 
   test('a business id that is no id is refused before the browser is touched', async () => {
