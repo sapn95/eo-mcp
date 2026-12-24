@@ -66,6 +66,7 @@ const freshState = () => ({
   searchAnswers: null,            // e.g. 504: the register times out
   breakCases: false,              // answer the case list with a 500
   breakPeriod: false,             // answer a period with a 500
+  hangUpCases: false,             // drop the connection on the case list, no answer
   nextAttachmentId: 1,
 });
 
@@ -115,6 +116,7 @@ export async function startPortal(overrides = {}) {
       let m;
       if (p === '/cases' && req.method === 'GET') {
         if (!state.registered) return send(res, 403, '');
+        if (state.hangUpCases) return req.socket.destroy();
         return state.breakCases ? problem(res, 500, 'boom') : send(res, 200, state.cases);
       }
       if ((m = /^\/service-periods\/([^/]+)\/([^/]+)$/.exec(p)) && req.method === 'GET') {
