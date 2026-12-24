@@ -263,6 +263,28 @@ describe('attachments', () => {
     assert.match(r.portal.detail, /unsupported file type/);
   });
 
+  test('an upload whose list cannot be read afterwards is still reported as uploaded', async () => {
+    // A plain error here read as "not uploaded", and the retry left the file twice.
+    portal.state.uploadThen = 'breakList';
+    const r = await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data.uploaded, true);
+    assert.equal(r.data.attachment.fileName, 'Example_Beleg.pdf');
+    assert.equal(r.data.attachments, null);
+    assert.match(r.data.warning, /hochgeladen.*nicht erneut hochladen/);
+    assert.equal(portal.state.attachments[ID].length, 1);
+  });
+
+  test('an upload that got no answer is reported as unknown, not as failed', async () => {
+    portal.state.uploadThen = 'hangUp';
+    const r = await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data.uploaded, 'unknown');
+    assert.match(r.data.error, /Nicht erneut hochladen/);
+    // The portal has it, which is exactly what the caller cannot know.
+    assert.equal(portal.state.attachments[ID].length, 1);
+  });
+
   test('nothing is attached to a claim that is no longer a draft', async () => {
     const r = await data('eo_upload_attachment', { business_id: OTHER_ID, category: 'DIVERS_001', file });
     assert.equal(r.uploaded, false);
@@ -389,6 +411,46 @@ describe('submitting', () => {
     assert.equal(r.submitted, false);
     assert.equal(r.http, 500);
     assert.match(r.error, /nicht eingereicht/);
+  });
+
+  test('a confirmation the portal accepted is never reported as a plain error when the read-back fails', async () => {
+    complete();
+    portal.state.confirmThen = 'breakCases';
+    const r = await call('eo_submit', { business_id: ID, confirm: true });
+    // Before, this was isError with "Die Fallübersicht liess sich nicht lesen":
+    // nothing told the caller that the claim had gone to the compensation office.
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data.submitted, 'unknown');
+    assert.equal(r.data.business_id, ID);
+    assert.deepEqual(r.data.portal, { status: 'ASSIGNED', assignedCompensationOffice: 'CHE000000001' });
+    assert.match(r.data.error, /Bestätigung angenommen.*HTTP 500.*eo_list_periods/);
+    assert.equal(portal.calls('POST', /confirm/).length, 1);
+    assert.equal(portal.state.cases[0].status, 'ASSIGNED');
+    // The way out the message names: once the list is readable again, a second
+    // call finds the case past the draft and confirms nothing a second time.
+    portal.state.breakCases = false;
+    const again = await data('eo_submit', { business_id: ID, confirm: true });
+    assert.equal(again.already_submitted, true);
+    assert.equal(portal.calls('POST', /confirm/).length, 1);
+  });
+
+  test('a confirmation that got no answer is reported as unknown, not as failed', async () => {
+    complete();
+    portal.state.confirmThen = 'hangUp';
+    const r = await call('eo_submit', { business_id: ID, confirm: true });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data.submitted, 'unknown');
+    assert.match(r.data.error, /keine Antwort.*eo_list_periods/);
+    assert.equal(portal.state.cases[0].status, 'ASSIGNED');
+  });
+
+  test('a confirmation turned away for want of a session is login_required, as before: it never arrived', async () => {
+    complete();
+    portal.state.confirmAnswers = 401;
+    const r = await data('eo_submit', { business_id: ID, confirm: true });
+    assert.equal(r.status, 'login_required');
+    assert.equal(r.submitted, undefined);
+    assert.equal(portal.state.cases[0].status, 'EDITING');
   });
 
   test('a confirmation the portal accepts and does not act on is not a submission', async () => {

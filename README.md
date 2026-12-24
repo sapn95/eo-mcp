@@ -233,7 +233,13 @@ What the tool guards:
 `EDITING`, when the period has not been confirmed as correct, when no activity
 is chosen, or when a required attachment is missing. After a confirmed call it
 asks the portal for the case list again and reports `submitted: true` only if
-the case is no longer in `EDITING` there.
+the case is no longer in `EDITING` there. When the confirmation was sent and
+its answer, or the case list after it, could not be read, the result is
+`submitted: "unknown"` and not an error: `eo_list_periods` shows whether the
+claim went through, and a second `eo_submit` never confirms a submitted case
+again. `eo_upload_attachment` answers `uploaded: "unknown"` in the same
+situation; look at `eo_get_form` before uploading again, or the file is there
+twice.
 
 ## Troubleshooting
 
