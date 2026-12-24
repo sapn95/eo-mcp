@@ -48,9 +48,9 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { chromium } from 'playwright';
-import { existsSync, readdirSync, mkdirSync, readFileSync, rmSync, chmodSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, mkdirSync, readFileSync, rmSync, chmodSync, statSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, dirname, basename, isAbsolute } from 'node:path';
+import { join, dirname, basename, isAbsolute, resolve, relative, sep } from 'node:path';
 
 // Name and version come from package.json, never from a second copy here:
 // `npm version` only bumps package.json, so a hardcoded string silently
@@ -422,6 +422,32 @@ function checkUpload(file) {
   if (!st.isFile()) throw new Error(`file ist keine Datei: ${file}`);
   if (!st.size) throw new Error(`file ist leer: ${file}`);
   if (st.size > UPLOAD_MAX) throw new Error(`file ist grösser als 5 MB, mehr nimmt das Portal nicht an: ${file}`);
+  // The path is all that stands between a caller and a private file landing
+  // in a claim that goes to the compensation office. Two kinds are never a
+  // receipt: this server's own session (the cache file is as good as the
+  // login, and the browser profile holds the same cookies), and anything
+  // hidden, which is where keys and credentials live (~/.ssh, ~/.aws,
+  // ~/.config, a .env). Both the path as given and the file it leads to are
+  // looked at, so a link with a harmless name does not get round either.
+  let real;
+  try { real = realpathSync(file); } catch { throw new Error(`file gibt es nicht: ${file}`); }
+  for (const path of new Set([resolve(file), real])) {
+    if (isOwnSession(path)) {
+      throw new Error('file ist die Sitzungsdatei dieses Servers oder liegt in seinem Browser-Profil — das wird nicht hochgeladen');
+    }
+    if (path.split(sep).some(part => part.startsWith('.'))) {
+      throw new Error(`file ist versteckt oder liegt in einem versteckten Ordner (ein Name mit führendem Punkt) — solche Dateien werden nicht hochgeladen: ${file}`);
+    }
+  }
+}
+
+// The session cache and everything under the browser profile, by the paths
+// they were configured with and by the ones those lead to.
+const realOr = p => { try { return realpathSync(p); } catch { return resolve(p); } };
+const within = (dir, path) => { const rel = relative(dir, path); return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel)); };
+function isOwnSession(path) {
+  if (STATE && (path === resolve(STATE) || path === realOr(STATE))) return true;
+  return Boolean(PROFILE) && (within(resolve(PROFILE), path) || within(realOr(PROFILE), path));
 }
 
 // ---- tool definitions ----
