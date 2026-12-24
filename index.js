@@ -216,9 +216,13 @@ class NotRegistered extends Error {}
 // failure of a request (a time-out, a connection that broke) leaves open
 // whether it arrived.
 const answeredBeforeTheBackend = e => e instanceof LoginRequired || e instanceof NotRegistered;
+// What a failed request said, as far as it may go into an answer: the first
+// line of its message. Playwright ends the message of a failed request with a
+// call log that lists the request headers, the session cookie among them.
+const firstLine = e => String(e?.message || e).split('\n')[0].trim();
 // Why a read after a write failed, in a few words for the caller.
 const why = e => (e instanceof LoginRequired ? 'die Sitzung ist abgelaufen, bitte eo_login'
-  : e instanceof NotRegistered ? 'das Konto ist nicht registriert' : (e.message || String(e)));
+  : e instanceof NotRegistered ? 'das Konto ist nicht registriert' : firstLine(e));
 
 // One request to the backend, sent with the browser's cookies. Redirects are
 // not followed: an expired session is answered with a redirect to AGOV, and
@@ -646,7 +650,7 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
         // The request left and no answer came back. A plain error here reads
         // as "not uploaded", and the retry it invites leaves the file twice.
         return text({
-          uploaded: 'unknown', business_id: id, detail: e.message || String(e),
+          uploaded: 'unknown', business_id: id, detail: firstLine(e),
           error: 'Die Datei wurde gesendet, vom Portal kam aber keine Antwort — ob sie angehängt ist, ist offen. Nicht erneut hochladen, bevor eo_get_form die Beilagen der Periode gezeigt hat',
         });
       }
@@ -729,7 +733,7 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
         r = await api('POST', `/cases/${encodeURIComponent(id)}/confirm`, { json: { language: LANGUAGE } });
       } catch (e) {
         if (answeredBeforeTheBackend(e)) throw e;
-        return unknown('Die Bestätigung wurde gesendet, vom Portal kam aber keine Antwort', { detail: e.message || String(e) });
+        return unknown('Die Bestätigung wurde gesendet, vom Portal kam aber keine Antwort', { detail: firstLine(e) });
       }
       if (!r.ok) return text({ submitted: false, ...refusal(r), error: 'Das Portal hat die Bestätigung abgelehnt — der Antrag ist nicht eingereicht' });
       // An accepted request is not a submitted claim. The case list is asked

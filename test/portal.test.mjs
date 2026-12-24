@@ -281,6 +281,10 @@ describe('attachments', () => {
     assert.equal(r.isError, false, r.raw);
     assert.equal(r.data.uploaded, 'unknown');
     assert.match(r.data.error, /Nicht erneut hochladen/);
+    // What the failed request said goes on as one line, without the call log
+    // that lists its headers.
+    assert.match(r.data.detail, /^apiRequestContext\.fetch: [^\n]+$/);
+    assert.doesNotMatch(r.raw, /Call log|cookie/i);
     // The portal has it, which is exactly what the caller cannot know.
     assert.equal(portal.state.attachments[ID].length, 1);
   });
@@ -441,6 +445,8 @@ describe('submitting', () => {
     assert.equal(r.isError, false, r.raw);
     assert.equal(r.data.submitted, 'unknown');
     assert.match(r.data.error, /keine Antwort.*eo_list_periods/);
+    assert.match(r.data.detail, /^apiRequestContext\.fetch: [^\n]+$/);
+    assert.doesNotMatch(r.raw, /Call log|cookie/i);
     assert.equal(portal.state.cases[0].status, 'ASSIGNED');
   });
 
