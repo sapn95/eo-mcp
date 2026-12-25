@@ -538,6 +538,11 @@ async function sessionStatus() {
 server.setRequestHandler(CallToolRequestSchema, async req => {
   const { name, arguments: args = {} } = req.params;
   const text = s => ({ content: [{ type: 'text', text: typeof s === 'string' ? s : JSON.stringify(s, null, 1) }] });
+  // An answer that is nothing but a failure: a lookup that did not work, a
+  // tool that does not exist. Without the flag a client that goes by it took
+  // these for results. An answer that says what became of a write
+  // (updated: false, submitted: false and the like) is not one of these.
+  const failed = s => ({ ...text(s), isError: true });
   const release = await takeTurn();
   try {
     if (name === 'eo_status') {
@@ -628,25 +633,25 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
       if (str('uid')) {
         // CHE-123.456.789, CHE123456789 and 123456789 are all the same number.
         const digits = str('uid').replace(/[^0-9]/g, '');
-        if (digits.length !== 9) return text({ error: 'uid braucht neun Ziffern, z.B. CHE-123.456.789' });
+        if (digits.length !== 9) return failed({ error: 'uid braucht neun Ziffern, z.B. CHE-123.456.789' });
         const r = await api('GET', `/uids/CHE${digits}`);
         if (r.status === 404) return text({ employers: [], hint: `Das Register kennt keine UID CHE${digits}` });
-        if (!r.ok) return text({ ...refusal(r), error: 'Die UID liess sich nicht nachschlagen' });
+        if (!r.ok) return failed({ ...refusal(r), error: 'Die UID liess sich nicht nachschlagen' });
         return text({ employers: [r.data].flat().filter(Boolean) });
       }
-      if (!str('name')) return text({ error: 'name oder uid ist nötig — das Register lässt sich nicht ohne Firmennamen durchsuchen' });
+      if (!str('name')) return failed({ error: 'name oder uid ist nötig — das Register lässt sich nicht ohne Firmennamen durchsuchen' });
       const params = { organisationName: str('name') };
       if (str('zip')) params.npa = str('zip');
       if (str('town')) params.town = str('town');
       if (str('canton')) params.cantonAbbreviation = str('canton').toUpperCase();
       const r = await api('GET', '/uids', { params });
-      if (r.status === 504) return text({ error: 'Die Suche im Register hat zu lange gedauert — bitte mit Ort oder PLZ einschränken und erneut versuchen' });
-      if (!r.ok || !Array.isArray(r.data)) return text({ ...refusal(r), error: 'Die Suche im Register ist fehlgeschlagen' });
+      if (r.status === 504) return failed({ error: 'Die Suche im Register hat zu lange gedauert — bitte mit Ort oder PLZ einschränken und erneut versuchen' });
+      if (!r.ok || !Array.isArray(r.data)) return failed({ ...refusal(r), error: 'Die Suche im Register ist fehlgeschlagen' });
       return text({ employers: r.data });
     }
     if (name === 'eo_compensation_offices') {
       const r = await api('GET', '/compensation-offices', { params: { lang: LANGUAGE } });
-      if (!r.ok || !Array.isArray(r.data)) return text({ ...refusal(r), error: 'Die Liste der Ausgleichskassen liess sich nicht lesen' });
+      if (!r.ok || !Array.isArray(r.data)) return failed({ ...refusal(r), error: 'Die Liste der Ausgleichskassen liess sich nicht lesen' });
       const q = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
       const offices = q
         ? r.data.filter(o => String(o.description || '').toLowerCase().includes(q) || String(o.uid || '').toLowerCase() === q.replace(/[^a-z0-9]/g, ''))
@@ -785,7 +790,7 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
         compensation_office: now.assignedCompensationOffice ?? null,
       });
     }
-    return text({ error: `unknown tool ${name}` });
+    return failed({ error: `unknown tool ${name}` });
   } catch (e) {
     if (e instanceof LoginRequired) {
       return text({ status: 'login_required', message: 'Im EO-Portal ist niemand angemeldet — bitte zuerst eo_login.' });
