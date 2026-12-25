@@ -61,6 +61,13 @@ const freshState = () => ({
   putAlters: null,                // fn(form) run on a write before it is stored
   confirmAnswers: null,           // e.g. 500: refuse the confirmation
   confirmKeepsEditing: false,     // accept the confirmation, change nothing
+  // What happens once a confirmation was accepted: 'breakCases' answers the
+  // case list with a 500 from then on, 'hangUp' drops the connection without
+  // an answer to the confirmation itself, and a number answers it with that
+  // status, as a gateway does that never heard back from the portal.
+  confirmThen: null,
+  // The same for an accepted upload: 'breakList' | 'hangUp' | a status.
+  uploadThen: null,
   deleteLies: false,              // answer 204 and keep the attachment
   uploadAnswers: null,            // e.g. 415: refuse the upload
   searchAnswers: null,            // e.g. 504: the register times out
@@ -83,6 +90,9 @@ export async function startPortal(overrides = {}) {
     res.writeHead(status, { 'content-type': 'application/problem+json' });
     res.end(JSON.stringify({ status, title: 'Problem', detail }));
   };
+
+  // A gateway speaks for itself: a page of HTML, not a problem document.
+  const gateway = (res, status) => send(res, status, `<html><body><h1>${status}</h1></body></html>`, { 'content-type': 'text/html' });
 
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -143,7 +153,7 @@ export async function startPortal(overrides = {}) {
       if ((m = /^\/cases\/([^/]+)\/attachments$/.exec(p))) {
         const id = m[1];
         if (req.method === 'GET') {
-          return state.attachments[id] === 'broken' ? problem(res, 500, 'boom') : send(res, 200, { attachments: state.attachments[id] || [] });
+          return state.attachments[id] === 'broken' || state.listBroken ? problem(res, 500, 'boom') : send(res, 200, { attachments: state.attachments[id] || [] });
         }
         if (req.method === 'POST') {
           if (state.uploadAnswers) return problem(res, state.uploadAnswers, 'unsupported file type');
@@ -152,6 +162,9 @@ export async function startPortal(overrides = {}) {
           const fileName = /name="attachment"; filename="([^"]+)"/.exec(text)?.[1];
           const attachment = { id: state.nextAttachmentId++, businessId: id, categoryId, fileName, fileSize: raw.length };
           state.attachments[id].push(attachment);
+          if (state.uploadThen === 'hangUp') return req.socket.destroy();
+          if (typeof state.uploadThen === 'number') return gateway(res, state.uploadThen);
+          if (state.uploadThen === 'breakList') state.listBroken = true;
           return send(res, 201, attachment);
         }
       }
@@ -164,6 +177,9 @@ export async function startPortal(overrides = {}) {
         if (state.confirmAnswers) return problem(res, state.confirmAnswers, 'cannot confirm');
         const c = state.cases.find(x => x.businessId === m[1]);
         if (!state.confirmKeepsEditing) { c.status = 'ASSIGNED'; c.assignedCompensationOffice = 'CHE000000001'; }
+        if (state.confirmThen === 'hangUp') return req.socket.destroy();
+        if (typeof state.confirmThen === 'number') return gateway(res, state.confirmThen);
+        if (state.confirmThen === 'breakCases') state.breakCases = true;
         return send(res, 200, { status: 'ASSIGNED', assignedCompensationOffice: 'CHE000000001' });
       }
       if (p === '/uids' && req.method === 'GET') {
