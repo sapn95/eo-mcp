@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startServer } from './client.mjs';
-import { startPortal, ID, OTHER_ID, IBAN } from './fixture-portal.mjs';
+import { startPortal, ID, OTHER_ID, IBAN, COOKIE } from './fixture-portal.mjs';
 
 let portal, srv;
 const dir = mkdtempSync(join(tmpdir(), 'eo-portal-'));
@@ -81,6 +81,24 @@ describe('reading', () => {
     const { raw, isError } = await call('eo_list_periods');
     assert.ok(isError);
     assert.match(raw, /Fallübersicht liess sich nicht lesen \(HTTP 500\)/);
+  });
+
+  test('a request that got no answer never puts the session cookie into the tool\'s answer', async () => {
+    // Playwright ends the message of a failed request with a call log that
+    // lists the request headers. It was passed on whole: a portal that could
+    // not be reached put the cookie into the text of the answer.
+    portal.state.hangUpCases = true;
+    for (const name of ['eo_list_periods', 'eo_status', 'eo_get_form']) {
+      const r = await call(name, name === 'eo_get_form' ? { business_id: ID } : {});
+      assert.equal(r.isError, true, name);
+      // Still says what happened, in one line.
+      assert.match(r.raw, /^ERROR: apiRequestContext\.fetch: [^\n]+$/, name);
+      assert.doesNotMatch(r.raw, /Call log|cookie|user-agent/i, name);
+      assert.equal(r.raw.includes(COOKIE), false, `${name} answered with the session cookie`);
+      assert.equal(r.raw.includes(String.fromCharCode(27)), false, `${name} answered with colour codes`);
+    }
+    // The request did carry the cookie; it is the answer that must not.
+    assert.ok(portal.calls('GET', /\/cases$/).every(c => c.authed));
   });
 
   test('the form comes with its attachments and what is still missing', async () => {

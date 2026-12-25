@@ -202,6 +202,22 @@ function forgetWhenClosed(c) {
 
 // ---- the portal's backend ----
 
+// What an error says, without what Playwright adds below it. The message of a
+// failed call ends in a "Call log:", and for a request to the backend that log
+// is the request line and every request header: the session cookie, in full.
+// The message is the text of a tool's answer, so a portal that could not be
+// reached put the cookie, which is as good as the login, into the answer.
+// Colour codes go too; they are noise in a JSON-RPC message.
+const COLOUR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
+const withoutCallLog = e => String(e?.message || e).split(/\r?\n\s*Call log:/)[0].replace(COLOUR, '').trim();
+// An error that says this much and holds nothing else. The message is not the
+// only place Playwright leaves the log in: the stack repeats it, and a property
+// `log` has it line by line, so whatever prints or serialises the error would
+// show the cookie after all. Clearing those one by one trusts the next version
+// not to add another. So the text goes into a new error, and the old one is not
+// its `cause`, which would bring all of it along.
+const quiet = e => new Error(withoutCallLog(e));
+
 // Thrown by `api` when the portal answers as it does to a browser nobody is
 // logged in with, and turned into status "login_required" in one place below.
 class LoginRequired extends Error {}
@@ -214,15 +230,22 @@ class NotRegistered extends Error {}
 // following it would hand back a login page with status 200.
 async function api(method, path, { json, multipart, params } = {}) {
   const c = await browser(headed);
-  const r = await c.request.fetch(`${API}${path}`, {
-    method,
-    // The portal's own client sends this header on every call to the backend.
-    headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' },
-    ...(json !== undefined ? { data: json } : {}),
-    ...(multipart ? { multipart } : {}),
-    ...(params ? { params } : {}),
-    maxRedirects: 0, failOnStatusCode: false, timeout: 30000,
-  });
+  let r;
+  try {
+    r = await c.request.fetch(`${API}${path}`, {
+      method,
+      // The portal's own client sends this header on every call to the backend.
+      headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' },
+      ...(json !== undefined ? { data: json } : {}),
+      ...(multipart ? { multipart } : {}),
+      ...(params ? { params } : {}),
+      maxRedirects: 0, failOnStatusCode: false, timeout: 30000,
+    });
+  } catch (e) {
+    // A request that got no answer (refused, reset, timed out). Whatever
+    // reads this error later must not find the request's headers on it.
+    throw quiet(e);
+  }
   const status = r.status();
   const type = r.headers()['content-type'] || '';
   let body;
@@ -702,7 +725,10 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
       return text({ status: 'login_required', message: 'Im EO-Portal ist niemand angemeldet — bitte zuerst eo_login.' });
     }
     if (e instanceof NotRegistered) return text({ status: 'not_registered', message: NOT_REGISTERED });
-    return { content: [{ type: 'text', text: 'ERROR: ' + (e.message || String(e)) }], isError: true };
+    // Not e.message as it is: a failed browser call of any kind carries a call
+    // log (addresses, and for a request its headers). What a browser that does
+    // not start has to say ("Browser logs:") stays, because it is the reason.
+    return { content: [{ type: 'text', text: 'ERROR: ' + withoutCallLog(e) }], isError: true };
   } finally {
     // Whatever happened, the next caller gets its turn.
     release();
