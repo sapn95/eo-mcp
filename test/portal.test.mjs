@@ -289,6 +289,19 @@ describe('attachments', () => {
     assert.equal(portal.state.attachments[ID].length, 1);
   });
 
+  test('an upload only the gateway answered is reported as unknown, not as refused', async () => {
+    // The gateway gave up waiting; the portal had the file all the same.
+    for (const status of [502, 503, 504]) {
+      portal.reset({ uploadThen: status });
+      const r = await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file });
+      assert.equal(r.isError, false, r.raw);
+      assert.equal(r.data.uploaded, 'unknown', r.raw);
+      assert.equal(r.data.http, status);
+      assert.match(r.data.error, /Nicht erneut hochladen/);
+      assert.equal(portal.state.attachments[ID].length, 1);
+    }
+  });
+
   test('nothing is attached to a claim that is no longer a draft', async () => {
     const r = await data('eo_upload_attachment', { business_id: OTHER_ID, category: 'DIVERS_001', file });
     assert.equal(r.uploaded, false);
@@ -430,8 +443,8 @@ describe('submitting', () => {
     assert.match(r.data.error, /Bestätigung angenommen.*HTTP 500.*eo_list_periods/);
     assert.equal(portal.calls('POST', /confirm/).length, 1);
     assert.equal(portal.state.cases[0].status, 'ASSIGNED');
-    // The way out the message names: once the list is readable again, a second
-    // call finds the case past the draft and confirms nothing a second time.
+    // Once the list is readable again, a second call finds the case past the
+    // draft and confirms nothing a second time.
     portal.state.breakCases = false;
     const again = await data('eo_submit', { business_id: ID, confirm: true });
     assert.equal(again.already_submitted, true);
@@ -445,9 +458,28 @@ describe('submitting', () => {
     assert.equal(r.isError, false, r.raw);
     assert.equal(r.data.submitted, 'unknown');
     assert.match(r.data.error, /keine Antwort.*eo_list_periods/);
+    // The portal may still be at work on it. A draft in the list is no proof
+    // that nothing arrived, and a second confirmation would go out.
+    assert.match(r.data.error, /EDITING beweist.*nichts.*bevor erneut eingereicht wird/);
     assert.match(r.data.detail, /^apiRequestContext\.fetch: [^\n]+$/);
     assert.doesNotMatch(r.raw, /Call log|cookie/i);
     assert.equal(portal.state.cases[0].status, 'ASSIGNED');
+  });
+
+  test('a confirmation only the gateway answered is reported as unknown, not as refused', async () => {
+    // A 504 says that the gateway heard nothing back, not that the portal
+    // refused: here the claim is with the compensation office.
+    for (const status of [502, 503, 504]) {
+      portal.reset({ confirmThen: status });
+      complete();
+      const r = await call('eo_submit', { business_id: ID, confirm: true });
+      assert.equal(r.isError, false, r.raw);
+      assert.equal(r.data.submitted, 'unknown', r.raw);
+      assert.equal(r.data.http, status);
+      assert.match(r.data.error, new RegExp(`HTTP ${status}.*eo_list_periods`));
+      assert.equal(portal.calls('POST', /confirm/).length, 1);
+      assert.equal(portal.state.cases[0].status, 'ASSIGNED');
+    }
   });
 
   test('a confirmation turned away for want of a session is login_required, as before: it never arrived', async () => {

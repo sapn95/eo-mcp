@@ -122,7 +122,10 @@ back on the next start. Both are created for your user only (`0700` and
 
 An expired session comes back as `{"status": "login_required"}` from every
 tool. Call `eo_login` again. An account the portal has no claimant for yet
-comes back as `{"status": "not_registered"}`.
+comes back as `{"status": "not_registered"}`. When the session ends right after
+the portal has accepted a confirmation or an upload, `eo_submit` and
+`eo_upload_attachment` report that outcome and name the session as the reason
+the rest could not be read.
 
 ## Environment
 
@@ -233,13 +236,17 @@ What the tool guards:
 `EDITING`, when the period has not been confirmed as correct, when no activity
 is chosen, or when a required attachment is missing. After a confirmed call it
 asks the portal for the case list again and reports `submitted: true` only if
-the case is no longer in `EDITING` there. When the confirmation was sent and
-its answer, or the case list after it, could not be read, the result is
-`submitted: "unknown"` and not an error: `eo_list_periods` shows whether the
-claim went through, and a second `eo_submit` never confirms a submitted case
-again. `eo_upload_attachment` answers `uploaded: "unknown"` in the same
-situation; look at `eo_get_form` before uploading again, or the file is there
-twice.
+the case is no longer in `EDITING` there.
+
+When no answer to the confirmation came back (a time-out, a broken connection,
+a 502, 503 or 504 from the gateway in front of the portal), or the case list
+after it could not be read, the result is `submitted: "unknown"` and not an
+error. `eo_list_periods` shows whether the claim went through: `ASSIGNED` means
+it did. `EDITING` right afterwards proves nothing yet, because the portal may
+still be working on it, so look again later or in the portal before submitting
+a second time. `eo_upload_attachment` answers `uploaded: "unknown"` when no
+answer came back; look at `eo_get_form` before uploading again, or the file is
+there twice.
 
 ## Troubleshooting
 
