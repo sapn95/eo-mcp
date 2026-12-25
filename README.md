@@ -173,6 +173,12 @@ claim is with the compensation office. The others are `INITIATED`,
 | `eo_upload_attachment` | Attaches a file of at most 5 MB under a category. |
 | `eo_delete_attachment` | Removes one attachment by id, from a draft only. |
 
+`eo_upload_attachment` takes an absolute path. It refuses the server's own
+session cache (`EO_STATE`), anything inside its browser profile (`EO_PROFILE`)
+and every hidden file or file in a hidden folder (a name with a leading dot),
+also when a link leads there. Nothing else about the file is judged: what is
+attached is what the path names.
+
 `eo_update_form` merges objects key by key. Any other value replaces what was
 there, including an array and `null`. The portal uses `null` for «not
 answered», so it is written as a value and the key stays.

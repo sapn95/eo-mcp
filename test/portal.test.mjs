@@ -3,7 +3,7 @@
 // irreversible call.
 import { test, describe, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startServer } from './client.mjs';
@@ -351,6 +351,48 @@ describe('attachments', () => {
     assert.match((await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file: empty })).raw, /ist leer/);
     assert.match((await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file: big })).raw, /grösser als 5 MB/);
     assert.equal(portal.requests.length, 0);
+  });
+
+  test('the server\'s own session and anything hidden are never attached', async () => {
+    // The path argument was the only check: the session cache, which is as
+    // good as the login, went into a claim like any receipt.
+    const upload = async f => (await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file: f }));
+    const state = join(dir, 'state.json');
+    const own = await upload(state);
+    assert.equal(own.isError, true);
+    assert.match(own.raw, /Sitzungsdatei dieses Servers/);
+
+    const inProfile = join(srv.scratch, 'profile', 'Example_Unterordner', 'Example_Beleg.pdf');
+    mkdirSync(join(srv.scratch, 'profile', 'Example_Unterordner'), { recursive: true });
+    writeFileSync(inProfile, '%PDF-1.4 example');
+    assert.match((await upload(inProfile)).raw, /Browser-Profil/);
+
+    // A harmless name that leads to the session file is the session file.
+    const link = join(dir, 'Example_Verknuepfung.pdf');
+    symlinkSync(state, link);
+    assert.match((await upload(link)).raw, /Sitzungsdatei dieses Servers/);
+
+    const dotFile = join(dir, '.Example_schluessel'); writeFileSync(dotFile, 'Example_Inhalt');
+    mkdirSync(join(dir, '.Example_ordner'));
+    const inDotDir = join(dir, '.Example_ordner', 'Example_Beleg.pdf'); writeFileSync(inDotDir, '%PDF-1.4 example');
+    const toDotDir = join(dir, 'Example_Verknuepfung_zwei.pdf'); symlinkSync(inDotDir, toDotDir);
+    for (const hidden of [dotFile, inDotDir, toDotDir]) {
+      const r = await upload(hidden);
+      assert.equal(r.isError, true, hidden);
+      assert.match(r.raw, /versteckt/, hidden);
+    }
+    // A ".." behind a link leads out of the folder the link points to, not back
+    // to where the link is. Next to the link lies a harmless namesake, which is
+    // what the check looked at while the session file was the one that was read.
+    const beside = mkdtempSync(join(tmpdir(), 'eo-beside-'));
+    writeFileSync(join(beside, 'state.json'), 'Example_Inhalt');
+    mkdirSync(join(dir, 'Example_Ordner'));
+    symlinkSync(join(dir, 'Example_Ordner'), join(beside, 'Example_Link'));
+    assert.match((await upload(`${beside}/Example_Link/../state.json`)).raw, /Sitzungsdatei dieses Servers/);
+
+    // None of it left the machine, and nothing was asked of the portal first.
+    assert.equal(portal.requests.length, 0);
+    assert.deepEqual(portal.state.attachments[ID], []);
   });
 
   test('an attachment is deleted by id, and only one the period has', async () => {
