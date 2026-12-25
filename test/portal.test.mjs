@@ -328,7 +328,7 @@ describe('attachments', () => {
 
   test('an upload only the gateway answered is reported as unknown, not as refused', async () => {
     // The gateway gave up waiting; the portal had the file all the same.
-    for (const status of [502, 503, 504]) {
+    for (const status of [502, 503, 504, 408, 524]) {
       portal.reset({ uploadThen: status });
       const r = await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file });
       assert.equal(r.isError, false, r.raw);
@@ -547,8 +547,9 @@ describe('submitting', () => {
 
   test('a confirmation only the gateway answered is reported as unknown, not as refused', async () => {
     // A 504 says that the gateway heard nothing back, not that the portal
-    // refused: here the claim is with the compensation office.
-    for (const status of [502, 503, 504]) {
+    // refused: here the claim is with the compensation office. 408, 520 and
+    // 524 are other gateways' words for the same.
+    for (const status of [502, 503, 504, 408, 520, 524]) {
       portal.reset({ confirmThen: status });
       complete();
       const r = await call('eo_submit', { business_id: ID, confirm: true });
@@ -561,6 +562,48 @@ describe('submitting', () => {
     }
   });
 
+  test('a confirmation that was carried out and answered with an error is not reported as refused', async () => {
+    // The claim is with the compensation office, and the tool said "der Antrag
+    // ist nicht eingereicht". A 500 can come after the work was done, and a 409
+    // because an earlier confirmation, one without an answer, went through.
+    for (const status of [500, 409]) {
+      portal.reset({ confirmThen: status });
+      complete();
+      const r = await data('eo_submit', { business_id: ID, confirm: true });
+      assert.equal(r.submitted, true, JSON.stringify(r));
+      assert.equal(r.status, 'ASSIGNED');
+      assert.equal(r.compensation_office, 'CHE000000001');
+      // The answer that does not fit is passed on, not swallowed.
+      assert.equal(r.http, status);
+      assert.match(r.warning, new RegExp(`HTTP ${status}.*nicht erneut einreichen`));
+      assert.equal(portal.calls('POST', /confirm/).length, 1);
+    }
+  });
+
+  test('an error whose case list cannot be read afterwards leaves the outcome unknown', async () => {
+    complete();
+    Object.assign(portal.state, { confirmAnswers: 500, confirmThen: 'breakCases' });
+    const r = await call('eo_submit', { business_id: ID, confirm: true });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data.submitted, 'unknown');
+    assert.equal(r.data.http, 500);
+    assert.equal(r.data.portal.detail, 'cannot confirm');
+    assert.match(r.data.error, /mit HTTP 500 beantwortet.*nicht lesen.*eo_list_periods/);
+  });
+
+  test('after an error, a case that is no draft any more counts as submitted only where the list says so', async () => {
+    // ERROR is not EDITING either, and a case that is gone proves nothing.
+    for (const [status, confirmMakes] of [['ERROR', c => { c.status = 'ERROR'; }], [undefined, () => { portal.state.cases.shift(); }]]) {
+      portal.reset({ confirmThen: 500, confirmMakes });
+      complete();
+      const r = await data('eo_submit', { business_id: ID, confirm: true });
+      assert.equal(r.submitted, 'unknown', JSON.stringify(r));
+      assert.equal(r.status, status);
+      assert.equal(r.http, 500);
+      assert.match(r.error, /eo_list_periods/);
+    }
+  });
+
   test('a confirmation turned away for want of a session is login_required, as before: it never arrived', async () => {
     complete();
     portal.state.confirmAnswers = 401;
@@ -570,12 +613,24 @@ describe('submitting', () => {
     assert.equal(portal.state.cases[0].status, 'EDITING');
   });
 
-  test('a confirmation the portal accepts and does not act on is not a submission', async () => {
+  test('a confirmation the portal accepts and does not act on is not a submission, and not a refusal either', async () => {
     complete();
     portal.state.confirmKeepsEditing = true;
     const r = await data('eo_submit', { business_id: ID, confirm: true });
-    assert.equal(r.submitted, false);
+    // It was false. The portal said yes a moment ago and may still be at work,
+    // and "false" is what a caller answers with a second confirmation.
+    assert.equal(r.submitted, 'unknown');
+    assert.equal(r.status, 'EDITING');
     assert.deepEqual(r.portal, { status: 'ASSIGNED', assignedCompensationOffice: 'CHE000000001' });
-    assert.match(r.error, /weiterhin als nicht eingereicht/);
+    assert.match(r.error, /angenommen.*im Status EDITING.*EDITING beweist.*nichts.*bevor erneut eingereicht wird/);
+  });
+
+  test('an accepted confirmation whose case is gone from the list is unknown', async () => {
+    complete();
+    portal.state.confirmMakes = () => { portal.state.cases.shift(); };
+    const r = await data('eo_submit', { business_id: ID, confirm: true });
+    assert.equal(r.submitted, 'unknown');
+    assert.equal(r.status, undefined);
+    assert.match(r.error, /angenommen.*nicht mehr.*eo_list_periods/);
   });
 });

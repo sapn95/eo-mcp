@@ -242,17 +242,21 @@ What the tool guards:
 `EDITING`, when the period has not been confirmed as correct, when no activity
 is chosen, or when a required attachment is missing. After a confirmed call it
 asks the portal for the case list again and reports `submitted: true` only if
-the case is no longer in `EDITING` there.
+the case is no longer in `EDITING` there. It asks after an error too, because
+the portal can break after its work is done: if the list shows the claim with
+the compensation office, the result is `submitted: true` with a warning. An
+error is a refusal (`submitted: false`) only if the case is still in `EDITING`.
 
 When no answer to the confirmation came back (a time-out, a broken connection,
 a 502, 503 or 504 from the gateway in front of the portal), or the case list
-after it could not be read, the result is `submitted: "unknown"` and not an
-error. `eo_list_periods` shows whether the claim went through: `ASSIGNED` means
-it did. `EDITING` right afterwards proves nothing yet, because the portal may
-still be working on it, so look again later or in the portal before submitting
-a second time. `eo_upload_attachment` answers `uploaded: "unknown"` when no
-answer came back; look at `eo_get_form` before uploading again, or the file is
-there twice.
+after it could not be read or does not fit the answer (the portal accepted the
+confirmation and still lists the case in `EDITING`), the result is
+`submitted: "unknown"` and not an error. `eo_list_periods` shows whether the
+claim went through: `ASSIGNED` means it did. `EDITING` right afterwards proves
+nothing yet, because the portal may still be working on it, so look again later
+or in the portal before submitting a second time. `eo_upload_attachment` answers
+`uploaded: "unknown"` when no answer came back; look at `eo_get_form` before
+uploading again, or the file is there twice.
 
 ## Troubleshooting
 
