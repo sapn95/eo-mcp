@@ -233,12 +233,13 @@ class NotRegistered extends Error {}
 // whether it arrived.
 const answeredBeforeTheBackend = e => e instanceof LoginRequired || e instanceof NotRegistered;
 // The other half of the same question. 502, 503 and 504 are what a gateway says
-// that got nothing back from the backend, and by then the backend may have done
-// what it was asked. So for a write they are no refusal but an answer that was
-// lost. A 503 can also be the backend's own "not now". Reading that as unknown
-// costs a look at the portal; reading a lost answer as a refusal tells somebody
-// that a claim was not submitted when it was.
-const answerWasLost = r => [502, 503, 504].includes(r.status);
+// that got nothing back from the backend; some use 408 or a code of their own
+// above 504 for the same. By then the backend may have done what it was asked.
+// So for a write they are no refusal but an answer that was lost. A 503 can also
+// be the backend's own "not now". Reading that as unknown costs a look at the
+// portal; reading a lost answer as a refusal tells somebody that a claim was not
+// submitted when it was.
+const answerWasLost = r => r.status === 408 || r.status >= 502;
 // What a failed request said, as far as it may go into an answer: the first
 // line of its message. Playwright ends the message of a failed request with a
 // call log that lists the request headers, the session cookie among them.
@@ -330,6 +331,8 @@ const STATUS_TEXT = {
   ASSIGNED: 'eingereicht, bei der Ausgleichskasse', PAPER: 'Papierformular verlangt', CLOSED: 'abgeschlossen',
   PRESCRIBED: 'verjährt', ARCHIVED: 'archiviert',
 };
+// The states that mean the compensation office has the claim.
+const SUBMITTED = ['ASSIGNED', 'CLOSED', 'ARCHIVED'];
 
 async function listPeriods() {
   const all = await cases();
@@ -514,7 +517,7 @@ const TOOLS = [
   { name: 'eo_compensation_offices', description: 'The compensation offices (Ausgleichskassen) the portal knows, each with id, uid and description. query filters by a substring of the description or by uid.', inputSchema: { type: 'object', properties: { query: { type: 'string' } } } },
   { name: 'eo_upload_attachment', description: 'Attach a file to the draft of one period. file = absolute path, at most 5 MB; the session files of this server and anything hidden (a name or a folder with a leading dot) are refused. category is one of FEUCOMP_001…004, ATTFORMENF_001/002, FICHEETRAN_001, CHOMAGE_001, FINFORMAST_001, ATTFORMAST_001 or DIVERS_001 (other documents); eo_get_form names the categories a claim still requires. Whether the file type is accepted is the portal\'s decision and its answer is passed on. uploaded:"unknown" means no answer to the upload came back: check eo_get_form before uploading again, or it is attached twice.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, category: { type: 'string' }, file: { type: 'string' } }, required: ['business_id', 'category', 'file'] } },
   { name: 'eo_delete_attachment', description: 'Remove one uploaded attachment from the draft of a period, by the id eo_get_form lists it under. Only a case in status EDITING is touched, and an id the period does not have is refused before anything is sent.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, attachment_id: { type: 'string' } }, required: ['business_id', 'attachment_id'] } },
-  { name: 'eo_submit', description: 'DANGER: confirm the claim and send it to the compensation office. Irreversible. Requires confirm:true; otherwise returns a dry run with the period, the form and the attachments exactly as they would be sent. Refused, confirm:true and all, where the case is not in status EDITING (already_submitted for a case that is past it), where the period has not been confirmed as correct, where no activity is chosen, or where a required attachment is missing. submitted:true is only reported once the portal lists the case in a status other than EDITING. submitted:"unknown" means the outcome could not be read: eo_list_periods shows it (ASSIGNED: submitted). EDITING right afterwards proves nothing yet, so look again later before submitting a second time.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['business_id'] } },
+  { name: 'eo_submit', description: 'DANGER: confirm the claim and send it to the compensation office. Irreversible. Requires confirm:true; otherwise returns a dry run with the period, the form and the attachments exactly as they would be sent. Refused, confirm:true and all, where the case is not in status EDITING (already_submitted for a case that is past it), where the period has not been confirmed as correct, where no activity is chosen, or where a required attachment is missing. submitted:true is only reported once the portal lists the case in a status other than EDITING. submitted:"unknown" means the outcome is open, because no answer came back or the case list did not settle it: eo_list_periods shows it (ASSIGNED: submitted). EDITING right afterwards proves nothing yet, so look again later before submitting a second time.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['business_id'] } },
 ];
 
 const server = new Server({ name: PKG.name, version: PKG.version }, { capabilities: { tools: {} } });
@@ -762,9 +765,8 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
       // Nothing is sent for a case that is not a draft. A case past EDITING has
       // been confirmed already, and a second confirmation could prove nothing.
       if (c.status !== 'EDITING') {
-        const past = ['ASSIGNED', 'CLOSED', 'ARCHIVED'].includes(c.status);
         return text({
-          submitted: false, status: c.status, ...(past ? { already_submitted: true } : {}),
+          submitted: false, status: c.status, ...(SUBMITTED.includes(c.status) ? { already_submitted: true } : {}),
           error: `Die Periode ist im Status ${c.status} (${STATUS_TEXT[c.status] || 'unbekannt'}), nicht EDITING — es wurde nichts gesendet`,
         });
       }
@@ -806,22 +808,36 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
         return unknown('Auf die Bestätigung kam keine Antwort des Portals', { detail: firstLine(e) });
       }
       if (answerWasLost(r)) return unknown(`Auf die Bestätigung kam keine Antwort des Portals, nur HTTP ${r.status}`, refusal(r));
-      if (!r.ok) return text({ submitted: false, ...refusal(r), error: 'Das Portal hat die Bestätigung abgelehnt — der Antrag ist nicht eingereicht' });
-      // An accepted request is not a submitted claim. The case list is asked
-      // again, and only a status other than EDITING there counts.
+      // The answer is not the outcome, neither way. A portal that accepted the
+      // confirmation may not have acted on it. One that answered with an error
+      // may have broken after its work was done, or refuse this confirmation
+      // because an earlier one went through. So the case list is asked again,
+      // whatever the answer was.
+      const said = `Das Portal hat die Bestätigung ${r.ok ? 'angenommen' : `mit HTTP ${r.status} beantwortet`}`;
+      const answer = r.ok ? { portal: r.data ?? r.text } : refusal(r);
       let now;
       try { now = (await cases()).find(x => x.businessId === id); } catch (e) {
         await saveState();
-        return unknown(`Das Portal hat die Bestätigung angenommen, der Status der Periode liess sich danach aber nicht lesen (${why(e)})`, { portal: r.data ?? r.text });
+        return unknown(`${said}, der Status der Periode liess sich danach aber nicht lesen (${why(e)})`, answer);
       }
       await saveState();
-      if (!now || now.status === 'EDITING') {
-        return text({ submitted: false, portal: r.data ?? r.text, error: 'Das Portal hat die Bestätigung angenommen, führt die Periode aber weiterhin als nicht eingereicht — bitte im Portal prüfen, bevor erneut eingereicht wird' });
+      const draft = now?.status === 'EDITING';
+      if (r.ok && (!now || draft)) {
+        return text({ submitted: false, ...answer, error: `${said}, führt die Periode aber weiterhin als nicht eingereicht — bitte im Portal prüfen, bevor erneut eingereicht wird` });
       }
-      return text({
-        submitted: true, business_id: id, status: now.status, status_text: STATUS_TEXT[now.status] || null,
-        compensation_office: now.assignedCompensationOffice ?? null,
-      });
+      if (draft) {
+        return text({ submitted: false, ...answer, error: 'Das Portal hat die Bestätigung abgelehnt — der Antrag ist nicht eingereicht' });
+      }
+      // After an error it takes a state that means the office has the claim:
+      // ERROR is not EDITING either.
+      if (r.ok || SUBMITTED.includes(now?.status)) {
+        return text({
+          submitted: true, business_id: id, status: now.status, status_text: STATUS_TEXT[now.status] || null,
+          compensation_office: now.assignedCompensationOffice ?? null,
+          ...(r.ok ? {} : { ...answer, warning: `${said}, führt die Periode aber als eingereicht — nicht erneut einreichen` }),
+        });
+      }
+      return unknown(`${said}, führt die Periode danach aber ${now ? `im Status ${now.status}` : 'nicht mehr'}`, { ...(now ? { status: now.status } : {}), ...answer });
     }
     return failed({ error: `unknown tool ${name}` });
   } catch (e) {

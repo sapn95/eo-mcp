@@ -61,10 +61,13 @@ const freshState = () => ({
   putAlters: null,                // fn(form) run on a write before it is stored
   confirmAnswers: null,           // e.g. 500: refuse the confirmation
   confirmKeepsEditing: false,     // accept the confirmation, change nothing
-  // What happens once a confirmation was accepted: 'breakCases' answers the
-  // case list with a 500 from then on, 'hangUp' drops the connection without
-  // an answer to the confirmation itself, and a number answers it with that
-  // status, as a gateway does that never heard back from the portal.
+  confirmMakes: null,             // fn(case) run on an accepted case instead of handing it over
+  // What happens once a confirmation was accepted: 'hangUp' drops the
+  // connection without an answer to the confirmation itself, and a number
+  // answers it with that status, as a gateway does that never heard back from
+  // the portal, or the portal when it breaks after its work was done.
+  // 'breakCases' answers the case list with a 500 from then on, also after a
+  // confirmation that was refused.
   confirmThen: null,
   // The same for an accepted upload: 'breakList' | 'hangUp' | a status.
   uploadThen: null,
@@ -174,12 +177,13 @@ export async function startPortal(overrides = {}) {
         return send(res, 204);
       }
       if ((m = /^\/cases\/([^/]+)\/confirm$/.exec(p)) && req.method === 'POST') {
+        if (state.confirmThen === 'breakCases') state.breakCases = true;
         if (state.confirmAnswers) return problem(res, state.confirmAnswers, 'cannot confirm');
         const c = state.cases.find(x => x.businessId === m[1]);
-        if (!state.confirmKeepsEditing) { c.status = 'ASSIGNED'; c.assignedCompensationOffice = 'CHE000000001'; }
+        if (state.confirmMakes) state.confirmMakes(c);
+        else if (!state.confirmKeepsEditing) { c.status = 'ASSIGNED'; c.assignedCompensationOffice = 'CHE000000001'; }
         if (state.confirmThen === 'hangUp') return req.socket.destroy();
         if (typeof state.confirmThen === 'number') return gateway(res, state.confirmThen);
-        if (state.confirmThen === 'breakCases') state.breakCases = true;
         return send(res, 200, { status: 'ASSIGNED', assignedCompensationOffice: 'CHE000000001' });
       }
       if (p === '/uids' && req.method === 'GET') {
