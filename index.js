@@ -517,7 +517,7 @@ const TOOLS = [
   { name: 'eo_compensation_offices', description: 'The compensation offices (Ausgleichskassen) the portal knows, each with id, uid and description. query filters by a substring of the description or by uid.', inputSchema: { type: 'object', properties: { query: { type: 'string' } } } },
   { name: 'eo_upload_attachment', description: 'Attach a file to the draft of one period. file = absolute path, at most 5 MB; the session files of this server and anything hidden (a name or a folder with a leading dot) are refused. category is one of FEUCOMP_001…004, ATTFORMENF_001/002, FICHEETRAN_001, CHOMAGE_001, FINFORMAST_001, ATTFORMAST_001 or DIVERS_001 (other documents); eo_get_form names the categories a claim still requires. Whether the file type is accepted is the portal\'s decision and its answer is passed on. uploaded:"unknown" means no answer to the upload came back: check eo_get_form before uploading again, or it is attached twice.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, category: { type: 'string' }, file: { type: 'string' } }, required: ['business_id', 'category', 'file'] } },
   { name: 'eo_delete_attachment', description: 'Remove one uploaded attachment from the draft of a period, by the id eo_get_form lists it under. Only a case in status EDITING is touched, and an id the period does not have is refused before anything is sent.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, attachment_id: { type: 'string' } }, required: ['business_id', 'attachment_id'] } },
-  { name: 'eo_submit', description: 'DANGER: confirm the claim and send it to the compensation office. Irreversible. Requires confirm:true; otherwise returns a dry run with the period, the form and the attachments exactly as they would be sent. Refused, confirm:true and all, where the case is not in status EDITING (already_submitted for a case that is past it), where the period has not been confirmed as correct, where no activity is chosen, or where a required attachment is missing. submitted:true is only reported once the portal lists the case in a status other than EDITING. submitted:"unknown" means the outcome is open, because no answer came back or the case list did not settle it: eo_list_periods shows it (ASSIGNED: submitted). EDITING right afterwards proves nothing yet, so look again later before submitting a second time.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['business_id'] } },
+  { name: 'eo_submit', description: 'DANGER: confirm the claim and send it to the compensation office. Irreversible. Requires confirm:true; otherwise returns a dry run with the period, the form and the attachments exactly as they would be sent. Refused, confirm:true and all, where the case is not in status EDITING (already_submitted for a case that is past it), where the period has not been confirmed as correct, where no activity is chosen, or where a required attachment is missing. submitted:true is only reported once the portal lists the case in a status other than EDITING, submitted:false after confirm:true only where nothing was sent or the portal refused and still lists the case as EDITING. submitted:"unknown" means the outcome is open, because no answer came back or the case list did not settle it: eo_list_periods shows it (ASSIGNED: submitted). EDITING right afterwards proves nothing yet, so look again later before submitting a second time.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['business_id'] } },
 ];
 
 const server = new Server({ name: PKG.name, version: PKG.version }, { capabilities: { tools: {} } });
@@ -822,15 +822,14 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
       }
       await saveState();
       const draft = now?.status === 'EDITING';
-      if (r.ok && (!now || draft)) {
-        return text({ submitted: false, ...answer, error: `${said}, führt die Periode aber weiterhin als nicht eingereicht — bitte im Portal prüfen, bevor erneut eingereicht wird` });
-      }
-      if (draft) {
+      // Not submitted is what both have to say, the answer and the list. After
+      // a yes, a draft in the list may just not have been worked on yet.
+      if (draft && !r.ok) {
         return text({ submitted: false, ...answer, error: 'Das Portal hat die Bestätigung abgelehnt — der Antrag ist nicht eingereicht' });
       }
       // After an error it takes a state that means the office has the claim:
       // ERROR is not EDITING either.
-      if (r.ok || SUBMITTED.includes(now?.status)) {
+      if (r.ok ? now && !draft : SUBMITTED.includes(now?.status)) {
         return text({
           submitted: true, business_id: id, status: now.status, status_text: STATUS_TEXT[now.status] || null,
           compensation_office: now.assignedCompensationOffice ?? null,
