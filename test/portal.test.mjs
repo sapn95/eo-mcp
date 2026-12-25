@@ -613,12 +613,24 @@ describe('submitting', () => {
     assert.equal(portal.state.cases[0].status, 'EDITING');
   });
 
-  test('a confirmation the portal accepts and does not act on is not a submission', async () => {
+  test('a confirmation the portal accepts and does not act on is not a submission, and not a refusal either', async () => {
     complete();
     portal.state.confirmKeepsEditing = true;
     const r = await data('eo_submit', { business_id: ID, confirm: true });
-    assert.equal(r.submitted, false);
+    // It was false. The portal said yes a moment ago and may still be at work,
+    // and "false" is what a caller answers with a second confirmation.
+    assert.equal(r.submitted, 'unknown');
+    assert.equal(r.status, 'EDITING');
     assert.deepEqual(r.portal, { status: 'ASSIGNED', assignedCompensationOffice: 'CHE000000001' });
-    assert.match(r.error, /weiterhin als nicht eingereicht/);
+    assert.match(r.error, /angenommen.*im Status EDITING.*EDITING beweist.*nichts.*bevor erneut eingereicht wird/);
+  });
+
+  test('an accepted confirmation whose case is gone from the list is unknown', async () => {
+    complete();
+    portal.state.confirmMakes = () => { portal.state.cases.shift(); };
+    const r = await data('eo_submit', { business_id: ID, confirm: true });
+    assert.equal(r.submitted, 'unknown');
+    assert.equal(r.status, undefined);
+    assert.match(r.error, /angenommen.*nicht mehr.*eo_list_periods/);
   });
 });
