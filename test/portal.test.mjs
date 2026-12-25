@@ -362,6 +362,15 @@ describe('attachments', () => {
       assert.equal(r.isError, true, hidden);
       assert.match(r.raw, /versteckt/, hidden);
     }
+    // A ".." behind a link leads out of the folder the link points to, not back
+    // to where the link is. Next to the link lies a harmless namesake, which is
+    // what the check looked at while the session file was the one that was read.
+    const beside = mkdtempSync(join(tmpdir(), 'eo-beside-'));
+    writeFileSync(join(beside, 'state.json'), 'Example_Inhalt');
+    mkdirSync(join(dir, 'Example_Ordner'));
+    symlinkSync(join(dir, 'Example_Ordner'), join(beside, 'Example_Link'));
+    assert.match((await upload(`${beside}/Example_Link/../state.json`)).raw, /Sitzungsdatei dieses Servers/);
+
     // None of it left the machine, and nothing was asked of the portal first.
     assert.equal(portal.requests.length, 0);
     assert.deepEqual(portal.state.attachments[ID], []);

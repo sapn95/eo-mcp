@@ -475,7 +475,7 @@ function checkUpload(file) {
   // ~/.config, a .env). Both the path as given and the file it leads to are
   // looked at, so a link with a harmless name does not get round either.
   let real;
-  try { real = realpathSync(file); } catch { throw new Error(`file gibt es nicht: ${file}`); }
+  try { real = realPath(file); } catch { throw new Error(`file gibt es nicht: ${file}`); }
   for (const path of new Set([resolve(file), real])) {
     if (isOwnSession(path)) {
       throw new Error('file ist die Sitzungsdatei dieses Servers oder liegt in seinem Browser-Profil — das wird nicht hochgeladen');
@@ -486,9 +486,16 @@ function checkUpload(file) {
   }
 }
 
+// Where a path leads, asked of the system itself. Node's own realpathSync takes
+// a ".." out of the text before it follows any link, and opening the file does
+// it the other way round: for "<link>/../state.json" these are two different
+// files, and the one that was checked was not the one that was read. Node's
+// version also keeps the letter case it was given, which says nothing on a file
+// system that ignores case.
+const realPath = p => realpathSync.native(p);
 // The session cache and everything under the browser profile, by the paths
 // they were configured with and by the ones those lead to.
-const realOr = p => { try { return realpathSync(p); } catch { return resolve(p); } };
+const realOr = p => { try { return realPath(p); } catch { return resolve(p); } };
 const within = (dir, path) => { const rel = relative(dir, path); return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel)); };
 function isOwnSession(path) {
   if (STATE && (path === resolve(STATE) || path === realOr(STATE))) return true;
@@ -505,7 +512,7 @@ const TOOLS = [
   { name: 'eo_update_form', description: 'Change the DRAFT of a claim form. changes is laid over the stored form: objects are merged key by key, any other value (including an array and null) replaces what was there — so {"familySituation":{"hasChildren":false}} touches that one answer. Read the form with eo_get_form first and keep to its field names. An employee, as the portal stores one: activity = {hasIncome:true, employerInSwitzerland:true, activityType:"EMPLOYEE", activityDetails:{_type:"ActivityEmployee", employer:{uid, organisationName, town, npa, address, cantonAbbreviation, compensationOffice:{uid, notFound:false, accountNumber:null}, notFound:false, byUid:true, farmingAllowance:false}, otherEmployer:[]}}, with the employer taken from eo_search_employers. activityType is one of EMPLOYEE, APPRENTICE, STUDENT, FREELANCE, FREELANCE_AND_EMPLOYEE, NOT_GAINFULLY_EMPLOYED, UNEMPLOYED_WITH_INTERMEDIATE_PROFIT, UNEMPLOYED_WITHOUT_INTERMEDIATE_PROFIT, INTERNATIONAL_EMPLOYEES, ANOBAG. Only a case in status EDITING is changed, the write carries the version that was read (a change made elsewhere in between is refused, not overwritten), and the stored form is read back and compared with what was asked for. Nothing is submitted by this.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, changes: { type: 'object', description: 'partial form, merged into the stored one' } }, required: ['business_id', 'changes'] } },
   { name: 'eo_search_employers', description: 'Look an employer up in the register the portal uses, by name (optionally narrowed by zip, town, canton) or by uid (CHE-123.456.789, any punctuation). Each hit carries uid, organisationName, address, npa, town, cantonAbbreviation and the uid of its compensation office.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, zip: { type: 'string' }, town: { type: 'string' }, canton: { type: 'string', description: 'two letters, e.g. BE' }, uid: { type: 'string' } } } },
   { name: 'eo_compensation_offices', description: 'The compensation offices (Ausgleichskassen) the portal knows, each with id, uid and description. query filters by a substring of the description or by uid.', inputSchema: { type: 'object', properties: { query: { type: 'string' } } } },
-  { name: 'eo_upload_attachment', description: 'Attach a file to the draft of one period. file = absolute path, at most 5 MB. category is one of FEUCOMP_001…004, ATTFORMENF_001/002, FICHEETRAN_001, CHOMAGE_001, FINFORMAST_001, ATTFORMAST_001 or DIVERS_001 (other documents); eo_get_form names the categories a claim still requires. Whether the file type is accepted is the portal\'s decision and its answer is passed on. uploaded:"unknown" means no answer to the upload came back: check eo_get_form before uploading again, or it is attached twice.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, category: { type: 'string' }, file: { type: 'string' } }, required: ['business_id', 'category', 'file'] } },
+  { name: 'eo_upload_attachment', description: 'Attach a file to the draft of one period. file = absolute path, at most 5 MB; the session files of this server and anything hidden (a name or a folder with a leading dot) are refused. category is one of FEUCOMP_001…004, ATTFORMENF_001/002, FICHEETRAN_001, CHOMAGE_001, FINFORMAST_001, ATTFORMAST_001 or DIVERS_001 (other documents); eo_get_form names the categories a claim still requires. Whether the file type is accepted is the portal\'s decision and its answer is passed on. uploaded:"unknown" means no answer to the upload came back: check eo_get_form before uploading again, or it is attached twice.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, category: { type: 'string' }, file: { type: 'string' } }, required: ['business_id', 'category', 'file'] } },
   { name: 'eo_delete_attachment', description: 'Remove one uploaded attachment from the draft of a period, by the id eo_get_form lists it under. Only a case in status EDITING is touched, and an id the period does not have is refused before anything is sent.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, attachment_id: { type: 'string' } }, required: ['business_id', 'attachment_id'] } },
   { name: 'eo_submit', description: 'DANGER: confirm the claim and send it to the compensation office. Irreversible. Requires confirm:true; otherwise returns a dry run with the period, the form and the attachments exactly as they would be sent. Refused, confirm:true and all, where the case is not in status EDITING (already_submitted for a case that is past it), where the period has not been confirmed as correct, where no activity is chosen, or where a required attachment is missing. submitted:true is only reported once the portal lists the case in a status other than EDITING. submitted:"unknown" means the outcome could not be read: eo_list_periods shows it (ASSIGNED: submitted). EDITING right afterwards proves nothing yet, so look again later before submitting a second time.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['business_id'] } },
 ];
