@@ -194,5 +194,10 @@ describe('attached to a running browser', () => {
     const { raw, isError } = await srv.call('eo_status');
     assert.ok(isError);
     assert.match(raw, /127\.0\.0\.1:1/);
+    // One line, without the call log a failed browser call ends in. This one
+    // never went through a request to the backend, so it is the answer itself
+    // that has to cut the log.
+    assert.doesNotMatch(raw, /Call log/);
+    assert.equal(raw.includes('\n'), false, raw);
   });
 });

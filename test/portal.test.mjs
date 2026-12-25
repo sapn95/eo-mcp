@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startServer } from './client.mjs';
-import { startPortal, ID, OTHER_ID, IBAN } from './fixture-portal.mjs';
+import { startPortal, ID, OTHER_ID, IBAN, COOKIE } from './fixture-portal.mjs';
 
 let portal, srv;
 const dir = mkdtempSync(join(tmpdir(), 'eo-portal-'));
@@ -81,6 +81,24 @@ describe('reading', () => {
     const { raw, isError } = await call('eo_list_periods');
     assert.ok(isError);
     assert.match(raw, /Fallübersicht liess sich nicht lesen \(HTTP 500\)/);
+  });
+
+  test('a request that got no answer never puts the session cookie into the tool\'s answer', async () => {
+    // Playwright ends the message of a failed request with a call log that
+    // lists the request headers. It was passed on whole: a portal that could
+    // not be reached put the cookie into the text of the answer.
+    portal.state.hangUpCases = true;
+    for (const name of ['eo_list_periods', 'eo_status', 'eo_get_form']) {
+      const r = await call(name, name === 'eo_get_form' ? { business_id: ID } : {});
+      assert.equal(r.isError, true, name);
+      // Still says what happened, in one line.
+      assert.match(r.raw, /^ERROR: apiRequestContext\.fetch: [^\n]+$/, name);
+      assert.doesNotMatch(r.raw, /Call log|cookie|user-agent/i, name);
+      assert.equal(r.raw.includes(COOKIE), false, `${name} answered with the session cookie`);
+      assert.equal(r.raw.includes(String.fromCharCode(27)), false, `${name} answered with colour codes`);
+    }
+    // The request did carry the cookie; it is the answer that must not.
+    assert.ok(portal.calls('GET', /\/cases$/).every(c => c.authed));
   });
 
   test('the form comes with its attachments and what is still missing', async () => {
@@ -263,6 +281,45 @@ describe('attachments', () => {
     assert.match(r.portal.detail, /unsupported file type/);
   });
 
+  test('an upload whose list cannot be read afterwards is still reported as uploaded', async () => {
+    // A plain error here read as "not uploaded", and the retry left the file twice.
+    portal.state.uploadThen = 'breakList';
+    const r = await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data.uploaded, true);
+    assert.equal(r.data.attachment.fileName, 'Example_Beleg.pdf');
+    assert.equal(r.data.attachments, null);
+    assert.match(r.data.warning, /hochgeladen.*nicht erneut hochladen/);
+    assert.equal(portal.state.attachments[ID].length, 1);
+  });
+
+  test('an upload that got no answer is reported as unknown, not as failed', async () => {
+    portal.state.uploadThen = 'hangUp';
+    const r = await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data.uploaded, 'unknown');
+    assert.match(r.data.error, /Nicht erneut hochladen/);
+    // What the failed request said goes on as one line, without the call log
+    // that lists its headers.
+    assert.match(r.data.detail, /^apiRequestContext\.fetch: [^\n]+$/);
+    assert.doesNotMatch(r.raw, /Call log|cookie/i);
+    // The portal has it, which is exactly what the caller cannot know.
+    assert.equal(portal.state.attachments[ID].length, 1);
+  });
+
+  test('an upload only the gateway answered is reported as unknown, not as refused', async () => {
+    // The gateway gave up waiting; the portal had the file all the same.
+    for (const status of [502, 503, 504]) {
+      portal.reset({ uploadThen: status });
+      const r = await call('eo_upload_attachment', { business_id: ID, category: 'DIVERS_001', file });
+      assert.equal(r.isError, false, r.raw);
+      assert.equal(r.data.uploaded, 'unknown', r.raw);
+      assert.equal(r.data.http, status);
+      assert.match(r.data.error, /Nicht erneut hochladen/);
+      assert.equal(portal.state.attachments[ID].length, 1);
+    }
+  });
+
   test('nothing is attached to a claim that is no longer a draft', async () => {
     const r = await data('eo_upload_attachment', { business_id: OTHER_ID, category: 'DIVERS_001', file });
     assert.equal(r.uploaded, false);
@@ -422,6 +479,67 @@ describe('submitting', () => {
     assert.equal(r.submitted, false);
     assert.equal(r.http, 500);
     assert.match(r.error, /nicht eingereicht/);
+  });
+
+  test('a confirmation the portal accepted is never reported as a plain error when the read-back fails', async () => {
+    complete();
+    portal.state.confirmThen = 'breakCases';
+    const r = await call('eo_submit', { business_id: ID, confirm: true });
+    // Before, this was isError with "Die Fallübersicht liess sich nicht lesen":
+    // nothing told the caller that the claim had gone to the compensation office.
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data.submitted, 'unknown');
+    assert.equal(r.data.business_id, ID);
+    assert.deepEqual(r.data.portal, { status: 'ASSIGNED', assignedCompensationOffice: 'CHE000000001' });
+    assert.match(r.data.error, /Bestätigung angenommen.*HTTP 500.*eo_list_periods/);
+    assert.equal(portal.calls('POST', /confirm/).length, 1);
+    assert.equal(portal.state.cases[0].status, 'ASSIGNED');
+    // Once the list is readable again, a second call finds the case past the
+    // draft and confirms nothing a second time.
+    portal.state.breakCases = false;
+    const again = await data('eo_submit', { business_id: ID, confirm: true });
+    assert.equal(again.already_submitted, true);
+    assert.equal(portal.calls('POST', /confirm/).length, 1);
+  });
+
+  test('a confirmation that got no answer is reported as unknown, not as failed', async () => {
+    complete();
+    portal.state.confirmThen = 'hangUp';
+    const r = await call('eo_submit', { business_id: ID, confirm: true });
+    assert.equal(r.isError, false, r.raw);
+    assert.equal(r.data.submitted, 'unknown');
+    assert.match(r.data.error, /keine Antwort.*eo_list_periods/);
+    // The portal may still be at work on it. A draft in the list is no proof
+    // that nothing arrived, and a second confirmation would go out.
+    assert.match(r.data.error, /EDITING beweist.*nichts.*bevor erneut eingereicht wird/);
+    assert.match(r.data.detail, /^apiRequestContext\.fetch: [^\n]+$/);
+    assert.doesNotMatch(r.raw, /Call log|cookie/i);
+    assert.equal(portal.state.cases[0].status, 'ASSIGNED');
+  });
+
+  test('a confirmation only the gateway answered is reported as unknown, not as refused', async () => {
+    // A 504 says that the gateway heard nothing back, not that the portal
+    // refused: here the claim is with the compensation office.
+    for (const status of [502, 503, 504]) {
+      portal.reset({ confirmThen: status });
+      complete();
+      const r = await call('eo_submit', { business_id: ID, confirm: true });
+      assert.equal(r.isError, false, r.raw);
+      assert.equal(r.data.submitted, 'unknown', r.raw);
+      assert.equal(r.data.http, status);
+      assert.match(r.data.error, new RegExp(`HTTP ${status}.*eo_list_periods`));
+      assert.equal(portal.calls('POST', /confirm/).length, 1);
+      assert.equal(portal.state.cases[0].status, 'ASSIGNED');
+    }
+  });
+
+  test('a confirmation turned away for want of a session is login_required, as before: it never arrived', async () => {
+    complete();
+    portal.state.confirmAnswers = 401;
+    const r = await data('eo_submit', { business_id: ID, confirm: true });
+    assert.equal(r.status, 'login_required');
+    assert.equal(r.submitted, undefined);
+    assert.equal(portal.state.cases[0].status, 'EDITING');
   });
 
   test('a confirmation the portal accepts and does not act on is not a submission', async () => {

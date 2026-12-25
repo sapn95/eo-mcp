@@ -202,6 +202,22 @@ function forgetWhenClosed(c) {
 
 // ---- the portal's backend ----
 
+// What an error says, without what Playwright adds below it. The message of a
+// failed call ends in a "Call log:", and for a request to the backend that log
+// is the request line and every request header: the session cookie, in full.
+// The message is the text of a tool's answer, so a portal that could not be
+// reached put the cookie, which is as good as the login, into the answer.
+// Colour codes go too; they are noise in a JSON-RPC message.
+const COLOUR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
+const withoutCallLog = e => String(e?.message || e).split(/\r?\n\s*Call log:/)[0].replace(COLOUR, '').trim();
+// An error that says this much and holds nothing else. The message is not the
+// only place Playwright leaves the log in: the stack repeats it, and a property
+// `log` has it line by line, so whatever prints or serialises the error would
+// show the cookie after all. Clearing those one by one trusts the next version
+// not to add another. So the text goes into a new error, and the old one is not
+// its `cause`, which would bring all of it along.
+const quiet = e => new Error(withoutCallLog(e));
+
 // Thrown by `api` when the portal answers as it does to a browser nobody is
 // logged in with, and turned into status "login_required" in one place below.
 class LoginRequired extends Error {}
@@ -209,20 +225,49 @@ class LoginRequired extends Error {}
 // its web client shows the confirmation-code page on exactly this answer.
 class NotRegistered extends Error {}
 
+// For a write whose answer decides what the caller is told. These two are
+// thrown when the gateway or the backend answered for a session that has
+// ended or an account that is not registered: an answer, and one that says
+// the request was turned away before it could do anything. Every other
+// failure of a request (a time-out, a connection that broke) leaves open
+// whether it arrived.
+const answeredBeforeTheBackend = e => e instanceof LoginRequired || e instanceof NotRegistered;
+// The other half of the same question. 502, 503 and 504 are what a gateway says
+// that got nothing back from the backend, and by then the backend may have done
+// what it was asked. So for a write they are no refusal but an answer that was
+// lost. A 503 can also be the backend's own "not now". Reading that as unknown
+// costs a look at the portal; reading a lost answer as a refusal tells somebody
+// that a claim was not submitted when it was.
+const answerWasLost = r => [502, 503, 504].includes(r.status);
+// What a failed request said, as far as it may go into an answer: the first
+// line of its message. Playwright ends the message of a failed request with a
+// call log that lists the request headers, the session cookie among them.
+const firstLine = e => String(e?.message || e).split('\n')[0].trim();
+// Why a read after a write failed, in a few words for the caller.
+const why = e => (e instanceof LoginRequired ? 'die Sitzung ist abgelaufen, bitte eo_login'
+  : e instanceof NotRegistered ? 'das Konto ist nicht registriert' : firstLine(e));
+
 // One request to the backend, sent with the browser's cookies. Redirects are
 // not followed: an expired session is answered with a redirect to AGOV, and
 // following it would hand back a login page with status 200.
 async function api(method, path, { json, multipart, params } = {}) {
   const c = await browser(headed);
-  const r = await c.request.fetch(`${API}${path}`, {
-    method,
-    // The portal's own client sends this header on every call to the backend.
-    headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' },
-    ...(json !== undefined ? { data: json } : {}),
-    ...(multipart ? { multipart } : {}),
-    ...(params ? { params } : {}),
-    maxRedirects: 0, failOnStatusCode: false, timeout: 30000,
-  });
+  let r;
+  try {
+    r = await c.request.fetch(`${API}${path}`, {
+      method,
+      // The portal's own client sends this header on every call to the backend.
+      headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' },
+      ...(json !== undefined ? { data: json } : {}),
+      ...(multipart ? { multipart } : {}),
+      ...(params ? { params } : {}),
+      maxRedirects: 0, failOnStatusCode: false, timeout: 30000,
+    });
+  } catch (e) {
+    // A request that got no answer (refused, reset, timed out). Whatever
+    // reads this error later must not find the request's headers on it.
+    throw quiet(e);
+  }
   const status = r.status();
   const type = r.headers()['content-type'] || '';
   let body;
@@ -460,9 +505,9 @@ const TOOLS = [
   { name: 'eo_update_form', description: 'Change the DRAFT of a claim form. changes is laid over the stored form: objects are merged key by key, any other value (including an array and null) replaces what was there — so {"familySituation":{"hasChildren":false}} touches that one answer. Read the form with eo_get_form first and keep to its field names. An employee, as the portal stores one: activity = {hasIncome:true, employerInSwitzerland:true, activityType:"EMPLOYEE", activityDetails:{_type:"ActivityEmployee", employer:{uid, organisationName, town, npa, address, cantonAbbreviation, compensationOffice:{uid, notFound:false, accountNumber:null}, notFound:false, byUid:true, farmingAllowance:false}, otherEmployer:[]}}, with the employer taken from eo_search_employers. activityType is one of EMPLOYEE, APPRENTICE, STUDENT, FREELANCE, FREELANCE_AND_EMPLOYEE, NOT_GAINFULLY_EMPLOYED, UNEMPLOYED_WITH_INTERMEDIATE_PROFIT, UNEMPLOYED_WITHOUT_INTERMEDIATE_PROFIT, INTERNATIONAL_EMPLOYEES, ANOBAG. Only a case in status EDITING is changed, the write carries the version that was read (a change made elsewhere in between is refused, not overwritten), and the stored form is read back and compared with what was asked for. Nothing is submitted by this.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, changes: { type: 'object', description: 'partial form, merged into the stored one' } }, required: ['business_id', 'changes'] } },
   { name: 'eo_search_employers', description: 'Look an employer up in the register the portal uses, by name (optionally narrowed by zip, town, canton) or by uid (CHE-123.456.789, any punctuation). Each hit carries uid, organisationName, address, npa, town, cantonAbbreviation and the uid of its compensation office.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, zip: { type: 'string' }, town: { type: 'string' }, canton: { type: 'string', description: 'two letters, e.g. BE' }, uid: { type: 'string' } } } },
   { name: 'eo_compensation_offices', description: 'The compensation offices (Ausgleichskassen) the portal knows, each with id, uid and description. query filters by a substring of the description or by uid.', inputSchema: { type: 'object', properties: { query: { type: 'string' } } } },
-  { name: 'eo_upload_attachment', description: 'Attach a file to the draft of one period. file = absolute path, at most 5 MB. category is one of FEUCOMP_001…004, ATTFORMENF_001/002, FICHEETRAN_001, CHOMAGE_001, FINFORMAST_001, ATTFORMAST_001 or DIVERS_001 (other documents); eo_get_form names the categories a claim still requires. Whether the file type is accepted is the portal\'s decision and its answer is passed on.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, category: { type: 'string' }, file: { type: 'string' } }, required: ['business_id', 'category', 'file'] } },
+  { name: 'eo_upload_attachment', description: 'Attach a file to the draft of one period. file = absolute path, at most 5 MB. category is one of FEUCOMP_001…004, ATTFORMENF_001/002, FICHEETRAN_001, CHOMAGE_001, FINFORMAST_001, ATTFORMAST_001 or DIVERS_001 (other documents); eo_get_form names the categories a claim still requires. Whether the file type is accepted is the portal\'s decision and its answer is passed on. uploaded:"unknown" means no answer to the upload came back: check eo_get_form before uploading again, or it is attached twice.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, category: { type: 'string' }, file: { type: 'string' } }, required: ['business_id', 'category', 'file'] } },
   { name: 'eo_delete_attachment', description: 'Remove one uploaded attachment from the draft of a period, by the id eo_get_form lists it under. Only a case in status EDITING is touched, and an id the period does not have is refused before anything is sent.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, attachment_id: { type: 'string' } }, required: ['business_id', 'attachment_id'] } },
-  { name: 'eo_submit', description: 'DANGER: confirm the claim and send it to the compensation office. Irreversible. Requires confirm:true; otherwise returns a dry run with the period, the form and the attachments exactly as they would be sent. Refused, confirm:true and all, where the case is not in status EDITING (already_submitted for a case that is past it), where the period has not been confirmed as correct, where no activity is chosen, or where a required attachment is missing. submitted:true is only reported once the portal lists the case in a status other than EDITING.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['business_id'] } },
+  { name: 'eo_submit', description: 'DANGER: confirm the claim and send it to the compensation office. Irreversible. Requires confirm:true; otherwise returns a dry run with the period, the form and the attachments exactly as they would be sent. Refused, confirm:true and all, where the case is not in status EDITING (already_submitted for a case that is past it), where the period has not been confirmed as correct, where no activity is chosen, or where a required attachment is missing. submitted:true is only reported once the portal lists the case in a status other than EDITING. submitted:"unknown" means the outcome could not be read: eo_list_periods shows it (ASSIGNED: submitted). EDITING right afterwards proves nothing yet, so look again later before submitting a second time.', inputSchema: { type: 'object', properties: { business_id: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['business_id'] } },
 ];
 
 const server = new Server({ name: PKG.name, version: PKG.version }, { capabilities: { tools: {} } });
@@ -645,16 +690,40 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
       if (c.status !== 'EDITING') {
         return text({ uploaded: false, status: c.status, error: `Die Periode ist im Status ${c.status} — Beilagen lassen sich nur einem Antrag im Status EDITING anhängen; es wurde nichts hochgeladen` });
       }
-      const r = await api('POST', `/cases/${encodeURIComponent(id)}/attachments`, {
-        multipart: {
-          categoryId: args.category,
-          attachment: { name: basename(args.file), mimeType: 'application/octet-stream', buffer: readFileSync(args.file) },
-        },
+      // Read before the request, so that a file that cannot be read is an
+      // ordinary error and not mistaken for a request that went out.
+      const buffer = readFileSync(args.file);
+      // For an upload the portal did not answer. A plain error here reads as
+      // "not uploaded", and the retry it invites leaves the file twice.
+      const unknown = extra => text({
+        uploaded: 'unknown', business_id: id, ...extra,
+        error: 'Auf das Hochladen kam keine Antwort des Portals — ob die Datei angehängt ist, ist offen. Nicht erneut hochladen, bevor eo_get_form die Beilagen der Periode gezeigt hat; fehlt die Datei dort, etwas später nochmals nachsehen, weil das Portal sie vielleicht noch verarbeitet',
       });
+      let r;
+      try {
+        r = await api('POST', `/cases/${encodeURIComponent(id)}/attachments`, {
+          multipart: {
+            categoryId: args.category,
+            attachment: { name: basename(args.file), mimeType: 'application/octet-stream', buffer },
+          },
+        });
+      } catch (e) {
+        if (answeredBeforeTheBackend(e)) throw e;
+        return unknown({ detail: firstLine(e) });
+      }
+      if (answerWasLost(r)) return unknown(refusal(r));
       if (!r.ok) return text({ uploaded: false, ...refusal(r), error: 'Das Portal hat die Datei nicht angenommen' });
       await saveState();
       // The list is the evidence that it is there, not the answer to the POST.
-      return text({ uploaded: true, attachment: r.data, attachments: await attachments(id) });
+      // When it cannot be read, the upload has still happened.
+      let list;
+      try { list = await attachments(id); } catch (e) {
+        return text({
+          uploaded: true, attachment: r.data, attachments: null,
+          warning: `Die Datei ist hochgeladen, die Liste der Beilagen liess sich danach aber nicht lesen (${why(e)}) — nicht erneut hochladen; eo_get_form zeigt die Beilagen`,
+        });
+      }
+      return text({ uploaded: true, attachment: r.data, attachments: list });
     }
     if (name === 'eo_delete_attachment') {
       const id = businessId(args);
@@ -708,11 +777,31 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
           ...summary,
         });
       }
-      const r = await api('POST', `/cases/${encodeURIComponent(id)}/confirm`, { json: { language: LANGUAGE } });
+      // From this request on the claim may be with the compensation office,
+      // and that cannot be taken back. Nothing that goes wrong from here may
+      // come out as a plain error: "ERROR: Die Fallübersicht liess sich nicht
+      // lesen" after an accepted confirmation told the caller that an
+      // irreversible step had failed when it had not.
+      const unknown = (what, extra = {}) => text({
+        submitted: 'unknown', business_id: id, ...extra,
+        error: `${what} — ob der Antrag eingereicht ist, ist offen. eo_list_periods zeigt den Status der Periode: ASSIGNED heisst eingereicht. EDITING beweist so kurz danach nichts, weil das Portal die Bestätigung vielleicht noch verarbeitet — später nochmals nachsehen oder im Portal prüfen, bevor erneut eingereicht wird`,
+      });
+      let r;
+      try {
+        r = await api('POST', `/cases/${encodeURIComponent(id)}/confirm`, { json: { language: LANGUAGE } });
+      } catch (e) {
+        if (answeredBeforeTheBackend(e)) throw e;
+        return unknown('Auf die Bestätigung kam keine Antwort des Portals', { detail: firstLine(e) });
+      }
+      if (answerWasLost(r)) return unknown(`Auf die Bestätigung kam keine Antwort des Portals, nur HTTP ${r.status}`, refusal(r));
       if (!r.ok) return text({ submitted: false, ...refusal(r), error: 'Das Portal hat die Bestätigung abgelehnt — der Antrag ist nicht eingereicht' });
       // An accepted request is not a submitted claim. The case list is asked
       // again, and only a status other than EDITING there counts.
-      const now = (await cases()).find(x => x.businessId === id);
+      let now;
+      try { now = (await cases()).find(x => x.businessId === id); } catch (e) {
+        await saveState();
+        return unknown(`Das Portal hat die Bestätigung angenommen, der Status der Periode liess sich danach aber nicht lesen (${why(e)})`, { portal: r.data ?? r.text });
+      }
       await saveState();
       if (!now || now.status === 'EDITING') {
         return text({ submitted: false, portal: r.data ?? r.text, error: 'Das Portal hat die Bestätigung angenommen, führt die Periode aber weiterhin als nicht eingereicht — bitte im Portal prüfen, bevor erneut eingereicht wird' });
@@ -728,7 +817,10 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
       return text({ status: 'login_required', message: 'Im EO-Portal ist niemand angemeldet — bitte zuerst eo_login.' });
     }
     if (e instanceof NotRegistered) return text({ status: 'not_registered', message: NOT_REGISTERED });
-    return { content: [{ type: 'text', text: 'ERROR: ' + (e.message || String(e)) }], isError: true };
+    // Not e.message as it is: a failed browser call of any kind carries a call
+    // log (addresses, and for a request its headers). What a browser that does
+    // not start has to say ("Browser logs:") stays, because it is the reason.
+    return { content: [{ type: 'text', text: 'ERROR: ' + withoutCallLog(e) }], isError: true };
   } finally {
     // Whatever happened, the next caller gets its turn.
     release();
