@@ -210,14 +210,13 @@ function forgetWhenClosed(c) {
 // Colour codes go too; they are noise in a JSON-RPC message.
 const COLOUR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
 const withoutCallLog = e => String(e?.message || e).split(/\r?\n\s*Call log:/)[0].replace(COLOUR, '').trim();
-// The same error with the log taken out of it, not only out of what is shown:
-// the stack repeats the message, log and all.
-function quiet(e) {
-  if (!(e instanceof Error)) return new Error(withoutCallLog(e));
-  e.message = withoutCallLog(e);
-  e.stack = `${e.name}: ${e.message}`;
-  return e;
-}
+// An error that says this much and holds nothing else. The message is not the
+// only place Playwright leaves the log in: the stack repeats it, and a property
+// `log` has it line by line, so whatever prints or serialises the error would
+// show the cookie after all. Clearing those one by one trusts the next version
+// not to add another. So the text goes into a new error, and the old one is not
+// its `cause`, which would bring all of it along.
+const quiet = e => new Error(withoutCallLog(e));
 
 // Thrown by `api` when the portal answers as it does to a browser nobody is
 // logged in with, and turned into status "login_required" in one place below.
@@ -244,8 +243,7 @@ async function api(method, path, { json, multipart, params } = {}) {
     });
   } catch (e) {
     // A request that got no answer (refused, reset, timed out). Whatever
-    // reads this error later must not find what Playwright wrote below its
-    // first line: see withoutCallLog.
+    // reads this error later must not find the request's headers on it.
     throw quiet(e);
   }
   const status = r.status();
@@ -728,7 +726,8 @@ server.setRequestHandler(CallToolRequestSchema, async req => {
     }
     if (e instanceof NotRegistered) return text({ status: 'not_registered', message: NOT_REGISTERED });
     // Not e.message as it is: a failed browser call of any kind carries a call
-    // log (addresses, command lines, for a request its headers).
+    // log (addresses, and for a request its headers). What a browser that does
+    // not start has to say ("Browser logs:") stays, because it is the reason.
     return { content: [{ type: 'text', text: 'ERROR: ' + withoutCallLog(e) }], isError: true };
   } finally {
     // Whatever happened, the next caller gets its turn.
